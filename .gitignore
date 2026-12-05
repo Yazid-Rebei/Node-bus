@@ -1,0 +1,19 @@
+# Build & PlatformIO
+build/
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# Clangd / IntelliSense / IDE
+.cache/
+compile_commands.json
+.clangd
+.vscode/
+.settings/
+.mxproject
+
+# OS / Temp
+.DS_Store
+Thumbs.db
+*.swp
+*~
