@@ -46,6 +46,10 @@ SPI_HandleTypeDef hspi4;
 SPI_HandleTypeDef hspi5;
 
 /* USER CODE BEGIN PV */
+uint8_t btn_prev = 0;
+uint16_t lux = 0, dist_mm = 0;
+uint8_t  status = 0, thr_cm = 0;
+uint32_t frames_ok = 0, frames_bad = 0;
 
 uint8_t  tx[8], rx[8], prev[8];
 uint32_t n = 0, ok_cnt = 0, err_cnt = 0;
@@ -205,27 +209,65 @@ who_am_i = gyro_read_reg(0x0F);
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-    while (1)
-  {
-    for (int i = 0; i < 8; i++) tx[i] = (uint8_t)(n + i);
+  while (1)
+{
+   
+        uint8_t btn = (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_0) == GPIO_PIN_SET);
+
+    memset(tx, 0, 8);
+    if (btn && !btn_prev)                 /* front montant : nouvel appui */
+    {
+        uint8_t t = (thr_cm != 0) ? thr_cm : 30;
+        t += 5;
+        if (t > 100) t = 10;              /* on revient à 10 cm après 100 cm */
+        tx[0] = 0x03;                     /* commande : écrire le seuil */
+        tx[1] = t;                        /* nouveau seuil en cm */
+    }
+    else
+    {
+        tx[0] = 0x01;                     /* commande : lire les capteurs */
+    }
+    btn_prev = btn;
 
     HAL_StatusTypeDef st = esp_transfer();
 
-    if (st != HAL_OK) {
-        err_cnt++;
-    } else if (n > 0) {
-        if (memcmp(rx, prev, 8) == 0) ok_cnt++; else err_cnt++;
-    }
-    char l0[17], l1[17];
-snprintf(l0, sizeof(l0), "R:%02X%02X%02X%02X P:%02X%02X",
-         rx[0], rx[1], rx[2], rx[3], prev[0], prev[1]);
-snprintf(l1, sizeof(l1), "ok:%lu err:%lu",
-         (unsigned long)ok_cnt, (unsigned long)err_cnt);
-lcd_print(0, 0, l0);
-lcd_print(1, 0, l1);
+    uint8_t x = 0;
+    for (int i = 0; i < 7; i++) x ^= rx[i];
 
-    memcpy(prev, tx, 8);
-    n++;
+    char l0[17], l1[17];
+
+    if (st == HAL_OK && rx[0] == 0xA5 && x == rx[7])
+    {
+        frames_ok++;
+        status  = rx[1];
+        lux     = ((uint16_t)rx[2] << 8) | rx[3];
+        dist_mm = ((uint16_t)rx[4] << 8) | rx[5];
+        thr_cm  = rx[6];
+
+        uint16_t dist_cm = dist_mm / 10;
+        if (dist_cm > 999) dist_cm = 999;
+        uint8_t dist_valid = (status & 0x02) != 0;
+        uint8_t alert = dist_valid && (dist_cm < thr_cm);
+
+        HAL_GPIO_WritePin(GPIOG, GPIO_PIN_14, alert ? GPIO_PIN_SET : GPIO_PIN_RESET); /* rouge */
+        HAL_GPIO_WritePin(GPIOG, GPIO_PIN_13, alert ? GPIO_PIN_RESET : GPIO_PIN_SET); /* verte */
+
+        snprintf(l0, sizeof(l0), "Lum:%-12u", (unsigned)lux);
+        if (dist_valid)
+            snprintf(l1, sizeof(l1), "Dist:%3ucm S:%03u", (unsigned)dist_cm, (unsigned)thr_cm);
+        else
+            snprintf(l1, sizeof(l1), "Dist:---  S:%03u", (unsigned)thr_cm);
+    }
+    else
+    {
+        frames_bad++;
+        snprintf(l0, sizeof(l0), "Trame invalide  ");
+        snprintf(l1, sizeof(l1), "bad:%-11lu", (unsigned long)frames_bad);
+    }
+
+    lcd_print(0, 0, l0);
+    lcd_print(1, 0, l1);
+
     HAL_Delay(100);
     /* USER CODE END WHILE */
 
@@ -440,6 +482,12 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : PA0 */
+  GPIO_InitStruct.Pin = GPIO_PIN_0;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PG13 PG14 */
   GPIO_InitStruct.Pin = GPIO_PIN_13|GPIO_PIN_14;
