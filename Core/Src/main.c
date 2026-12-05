@@ -2,7 +2,7 @@
 /**
   ******************************************************************************
   * @file           : main.c
-  * @brief          : Main program body
+  * @brief          : SPI-Sentinel - maitre SPI4 (ESP32), SPI5 (gyro), I2C3 (LCD)
   ******************************************************************************
   * @attention
   *
@@ -21,7 +21,8 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include <stdio.h>
+#include <string.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -31,6 +32,45 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+
+/* ===================== REGLAGES DES EXPERIENCES ===========================
+ * EXPERIMENT = 1 : mode test (TEST_FRAMES trames, puis affichage des resultats)
+ * EXPERIMENT = 0 : fonctionnement normal : SPI4 en mode 2 (CPOL haut, CPHA 1 Edge),
+ *                  MSB first, prescaler 16 (1 MHz), reglé dans MX_SPI4_Init
+ *
+ * TEST_ID :
+ *   1 = mode 0 (CPOL 0, CPHA 0), MSB first
+ *   2 = mode 2 (CPOL 1, CPHA 0), MSB first
+ *   3 = mode 0,                  LSB first
+ *   4 = mode 2,                  LSB first
+ *
+ * TEST_PRESC : SPI_BAUDRATEPRESCALER_2 / 4 / 8 / 16 / 32 / 64 / 128 / 256
+ *   (SPI4 est sur APB2 = 16 MHz avec ta config HSI : /2 = 8 MHz, /128 = 125 kHz)
+ * ======================================================================== */
+#define EXPERIMENT    0
+#define TEST_ID       2
+#define TEST_PRESC    SPI_BAUDRATEPRESCALER_2
+#define TEST_FRAMES   1000
+
+#if   TEST_ID == 1
+  #define T_POL  SPI_POLARITY_LOW
+  #define T_PHA  SPI_PHASE_1EDGE
+  #define T_BIT  SPI_FIRSTBIT_MSB
+#elif TEST_ID == 2
+  #define T_POL  SPI_POLARITY_HIGH
+  #define T_PHA  SPI_PHASE_1EDGE
+  #define T_BIT  SPI_FIRSTBIT_MSB
+#elif TEST_ID == 3
+  #define T_POL  SPI_POLARITY_LOW
+  #define T_PHA  SPI_PHASE_1EDGE
+  #define T_BIT  SPI_FIRSTBIT_LSB
+#elif TEST_ID == 4
+  #define T_POL  SPI_POLARITY_HIGH
+  #define T_PHA  SPI_PHASE_1EDGE
+  #define T_BIT  SPI_FIRSTBIT_LSB
+#else
+  #error "TEST_ID doit valoir 1, 2, 3 ou 4"
+#endif
 
 /* USER CODE END PD */
 
@@ -46,19 +86,28 @@ SPI_HandleTypeDef hspi4;
 SPI_HandleTypeDef hspi5;
 
 /* USER CODE BEGIN PV */
-uint8_t btn_prev = 0;
+
+/* Trame SPI avec l'ESP32 */
+uint8_t  tx[8], rx[8];
+
+/* Mesures recues */
 uint16_t lux = 0, dist_mm = 0;
 uint8_t  status = 0, thr_cm = 0;
+
+/* Bouton utilisateur */
+uint8_t  btn_prev = 0;
+
+/* Compteurs de trames */
 uint32_t frames_ok = 0, frames_bad = 0;
+uint32_t bad_hal = 0;     /* erreur de transfert HAL                      */
+uint32_t bad_sync = 0;    /* octet de synchro different de 0xA5           */
+uint32_t bad_chk = 0;     /* synchro bon mais checksum faux               */
 
-uint8_t  tx[8], rx[8], prev[8];
-uint32_t n = 0, ok_cnt = 0, err_cnt = 0;
-
+/* Gyroscope et I2C */
 volatile uint8_t who_am_i = 0;
-
-volatile uint8_t i2c_found[8];   /* adresses trouvées pendant le scan */
+volatile uint8_t i2c_found[8];   /* adresses trouvees pendant le scan */
 volatile uint8_t i2c_count = 0;
-uint8_t lcd_addr = 0x27;         /* sera remplacée par l'adresse trouvée */
+uint8_t lcd_addr = 0x27;         /* adresse du LCD (0x27 ou 0x3F) */
 
 /* USER CODE END PV */
 
@@ -77,15 +126,15 @@ static void MX_SPI4_Init(void);
 
 #define GYRO_CS_LOW()   HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_RESET)
 #define GYRO_CS_HIGH()  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_SET)
+
+#define ESP_CS_LOW()    HAL_GPIO_WritePin(GPIOE, GPIO_PIN_4, GPIO_PIN_RESET)
+#define ESP_CS_HIGH()   HAL_GPIO_WritePin(GPIOE, GPIO_PIN_4, GPIO_PIN_SET)
+
 #define LCD_BL  0x08
 #define LCD_EN  0x04
 #define LCD_RS  0x01
 
-#define ESP_CS_LOW()   HAL_GPIO_WritePin(GPIOE, GPIO_PIN_4, GPIO_PIN_RESET)
-#define ESP_CS_HIGH()  HAL_GPIO_WritePin(GPIOE, GPIO_PIN_4, GPIO_PIN_SET)
-
-
-
+/* ---------- Transfert SPI4 vers l'ESP32 (8 octets, full-duplex) ---------- */
 static HAL_StatusTypeDef esp_transfer(void)
 {
     ESP_CS_LOW();
@@ -94,10 +143,12 @@ static HAL_StatusTypeDef esp_transfer(void)
     ESP_CS_HIGH();
     return s;
 }
+
+/* ---------- LCD 16x2 via PCF8574 (I2C) ---------- */
 static void lcd_write4(uint8_t nibble, uint8_t rs)
 {
     uint8_t d = (nibble & 0xF0) | LCD_BL | rs;
-    uint8_t b[2] = { d | LCD_EN, d };          /* impulsion sur EN */
+    uint8_t b[2] = { d | LCD_EN, d };               /* impulsion sur EN */
     HAL_I2C_Master_Transmit(&hi2c3, lcd_addr << 1, b, 2, 100);
 }
 
@@ -110,7 +161,7 @@ static void lcd_send(uint8_t byte, uint8_t rs)
 static void lcd_cmd(uint8_t c)
 {
     lcd_send(c, 0);
-    if (c < 4) HAL_Delay(2);                   /* clear et home sont lents */
+    if (c < 4) HAL_Delay(2);                        /* clear et home sont lents */
 }
 
 static void lcd_init(void)
@@ -119,11 +170,11 @@ static void lcd_init(void)
     lcd_write4(0x30, 0); HAL_Delay(5);
     lcd_write4(0x30, 0); HAL_Delay(1);
     lcd_write4(0x30, 0); HAL_Delay(1);
-    lcd_write4(0x20, 0); HAL_Delay(1);         /* passage en mode 4 bits */
-    lcd_cmd(0x28);                             /* 4 bits, 2 lignes, 5x8 */
-    lcd_cmd(0x0C);                             /* affichage on, curseur off */
-    lcd_cmd(0x01);                             /* effacer */
-    lcd_cmd(0x06);                             /* curseur vers la droite */
+    lcd_write4(0x20, 0); HAL_Delay(1);              /* passage en mode 4 bits */
+    lcd_cmd(0x28);                                  /* 4 bits, 2 lignes, 5x8 */
+    lcd_cmd(0x0C);                                  /* affichage on, curseur off */
+    lcd_cmd(0x01);                                  /* effacer */
+    lcd_cmd(0x06);                                  /* curseur vers la droite */
 }
 
 static void lcd_print(uint8_t row, uint8_t col, const char *s)
@@ -142,17 +193,75 @@ static void i2c_scan(void)
     }
 }
 
-uint8_t gyro_read_reg(uint8_t reg)
+/* ---------- Gyroscope (SPI5) ---------- */
+static uint8_t gyro_read_reg(uint8_t reg)
 {
-    uint8_t tx[2] = { reg | 0x80, 0x00 };   
-    uint8_t rx[2] = { 0 };
+    uint8_t gtx[2] = { reg | 0x80, 0x00 };          /* bit 7 = 1 : lecture */
+    uint8_t grx[2] = { 0 };
 
     GYRO_CS_LOW();
-    HAL_SPI_TransmitReceive(&hspi5, tx, rx, 2, 100);
+    HAL_SPI_TransmitReceive(&hspi5, gtx, grx, 2, 100);
     GYRO_CS_HIGH();
 
-    return rx[1];   /* rx[0] est reçu pendant l'envoi de l'adresse : sans intérêt */
+    return grx[1];   /* grx[0] est recu pendant l'envoi de l'adresse : sans interet */
 }
+
+#if EXPERIMENT
+/* ---------- Reconfiguration de SPI4 pour les experiences ---------- */
+static void spi4_reconfig(uint32_t pol, uint32_t pha, uint32_t presc, uint32_t first)
+{
+    HAL_SPI_DeInit(&hspi4);
+    hspi4.Init.CLKPolarity = pol;
+    hspi4.Init.CLKPhase = pha;
+    hspi4.Init.BaudRatePrescaler = presc;
+    hspi4.Init.FirstBit = first;
+    HAL_SPI_Init(&hspi4);
+}
+
+/* Page A : compteurs
+ *   ligne 1 : h = erreurs HAL, s = erreurs de synchro, c = erreurs de checksum
+ *   ligne 2 : ok = trames valides, bad = trames invalides                    */
+static void show_counters(void)
+{
+    char l0[17], l1[17];
+    snprintf(l0, sizeof(l0), "h%-3lu s%-3lu c%-3lu  ",
+             (unsigned long)bad_hal, (unsigned long)bad_sync, (unsigned long)bad_chk);
+    snprintf(l1, sizeof(l1), "ok%-5lu bad%-5lu",
+             (unsigned long)frames_ok, (unsigned long)frames_bad);
+    lcd_print(0, 0, l0);
+    lcd_print(1, 0, l1);
+}
+
+/* Page B : configuration reellement lue dans les registres de SPI4
+ *   ligne 1 : T = numero du test, M = mode (0 a 3), P = prescaler (0 = /2 ... 7 = /256),
+ *             MSB ou LSB first
+ *   ligne 2 : S = seuil lu, L = derniere valeur de lumiere                    */
+static void show_config(void)
+{
+    char l0[17], l1[17];
+    uint32_t cr1 = hspi4.Instance->CR1;
+    snprintf(l0, sizeof(l0), "T%d M%lu P%lu %s    ",
+             TEST_ID,
+             (unsigned long)(cr1 & 3),
+             (unsigned long)((cr1 >> 3) & 7),
+             (cr1 & SPI_CR1_LSBFIRST) ? "LSB" : "MSB");
+    snprintf(l1, sizeof(l1), "S:%03u L:%-5u   ", (unsigned)thr_cm, (unsigned)lux);
+    lcd_print(0, 0, l0);
+    lcd_print(1, 0, l1);
+}
+
+/* Fin de test : alterne les deux pages toutes les 3 secondes, sans fin */
+static void show_results_forever(void)
+{
+    for (;;)
+    {
+        show_counters();
+        HAL_Delay(3000);
+        show_config();
+        HAL_Delay(3000);
+    }
+}
+#endif /* EXPERIMENT */
 
 /* USER CODE END 0 */
 
@@ -189,38 +298,55 @@ int main(void)
   MX_I2C3_Init();
   MX_SPI4_Init();
   /* USER CODE BEGIN 2 */
-  ESP_CS_HIGH();
-GYRO_CS_HIGH();
-HAL_Delay(20);
 
-who_am_i = gyro_read_reg(0x0F);
+  /* Les deux chip select au repos (niveau haut) avant toute communication */
+  ESP_CS_HIGH();
+  GYRO_CS_HIGH();
+  HAL_Delay(20);
+
+  /* Etape 1 : test du gyroscope */
   who_am_i = gyro_read_reg(0x0F);
   if (who_am_i == 0xD4 || who_am_i == 0xD3)
     HAL_GPIO_WritePin(GPIOG, GPIO_PIN_13, GPIO_PIN_SET);   /* LED verte : OK */
   else
     HAL_GPIO_WritePin(GPIOG, GPIO_PIN_14, GPIO_PIN_SET);   /* LED rouge : erreur */
-  i2c_scan();                                    /* point d'arrêt ici pour lire i2c_found */
 
+  /* Etape 2 : I2C et LCD */
+  i2c_scan();
   lcd_init();
-  lcd_print(0, 0, "SPI-Sentinel");
-  lcd_print(1, 0, "yazid hh");
-  
+  lcd_print(0, 0, "SPI-Sentinel    ");
+  {
+      char b[17];
+      snprintf(b, sizeof(b), "WHO_AM_I=0x%02X   ", who_am_i);
+      lcd_print(1, 0, b);
+  }
+  HAL_Delay(1500);
+
+#if EXPERIMENT
+  /* Experience : reconfigure SPI4 selon TEST_ID et TEST_PRESC */
+  spi4_reconfig(T_POL, T_PHA, TEST_PRESC, T_BIT);
+  HAL_Delay(50);
+  memset(tx, 0, 8);
+  tx[0] = 0x01;
+  esp_transfer();                    /* trame a vide, non comptee */
+#endif
+
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
-{
-   
-        uint8_t btn = (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_0) == GPIO_PIN_SET);
+  {
+    /* ----- Bouton utilisateur (PA0) : change le seuil avec la commande 0x03 ----- */
+    uint8_t btn = (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_0) == GPIO_PIN_SET);
 
     memset(tx, 0, 8);
     if (btn && !btn_prev)                 /* front montant : nouvel appui */
     {
         uint8_t t = (thr_cm != 0) ? thr_cm : 30;
         t += 5;
-        if (t > 100) t = 10;              /* on revient à 10 cm après 100 cm */
-        tx[0] = 0x03;                     /* commande : écrire le seuil */
+        if (t > 100) t = 10;              /* retour a 10 cm apres 100 cm */
+        tx[0] = 0x03;                     /* commande : ecrire le seuil */
         tx[1] = t;                        /* nouveau seuil en cm */
     }
     else
@@ -229,14 +355,23 @@ who_am_i = gyro_read_reg(0x0F);
     }
     btn_prev = btn;
 
+    /* ----- Transaction SPI avec l'ESP32 ----- */
     HAL_StatusTypeDef st = esp_transfer();
 
+    /* ----- Verification de la trame recue ----- */
     uint8_t x = 0;
     for (int i = 0; i < 7; i++) x ^= rx[i];
 
-    char l0[17], l1[17];
+    uint8_t  valid = 0;
+    uint16_t dist_cm = 0;
+    uint8_t  dist_valid = 0;
 
-    if (st == HAL_OK && rx[0] == 0xA5 && x == rx[7])
+    if (st != HAL_OK)         bad_hal++;
+    else if (rx[0] != 0xA5)   bad_sync++;
+    else if (x != rx[7])      bad_chk++;
+    else                      valid = 1;
+
+    if (valid)
     {
         frames_ok++;
         status  = rx[1];
@@ -244,31 +379,57 @@ who_am_i = gyro_read_reg(0x0F);
         dist_mm = ((uint16_t)rx[4] << 8) | rx[5];
         thr_cm  = rx[6];
 
-        uint16_t dist_cm = dist_mm / 10;
+        dist_cm = dist_mm / 10;
         if (dist_cm > 999) dist_cm = 999;
-        uint8_t dist_valid = (status & 0x02) != 0;
-        uint8_t alert = dist_valid && (dist_cm < thr_cm);
+        dist_valid = (status & 0x02) != 0;
 
+        uint8_t alert = dist_valid && (dist_cm < thr_cm);
         HAL_GPIO_WritePin(GPIOG, GPIO_PIN_14, alert ? GPIO_PIN_SET : GPIO_PIN_RESET); /* rouge */
         HAL_GPIO_WritePin(GPIOG, GPIO_PIN_13, alert ? GPIO_PIN_RESET : GPIO_PIN_SET); /* verte */
-
-        snprintf(l0, sizeof(l0), "Lum:%-12u", (unsigned)lux);
-        if (dist_valid)
-            snprintf(l1, sizeof(l1), "Dist:%3ucm S:%03u", (unsigned)dist_cm, (unsigned)thr_cm);
-        else
-            snprintf(l1, sizeof(l1), "Dist:---  S:%03u", (unsigned)thr_cm);
     }
     else
     {
         frames_bad++;
-        snprintf(l0, sizeof(l0), "Trame invalide  ");
-        snprintf(l1, sizeof(l1), "bad:%-11lu", (unsigned long)frames_bad);
     }
 
-    lcd_print(0, 0, l0);
-    lcd_print(1, 0, l1);
+#if EXPERIMENT
+    /* ----- Mode test : on ne met le LCD a jour qu'une trame sur 10 ----- */
+    {
+        uint32_t total = frames_ok + frames_bad;
 
-    HAL_Delay(100);
+        if (total >= TEST_FRAMES)
+        {
+            show_results_forever();       /* ne retourne jamais */
+        }
+        if ((total % 10) == 0)
+        {
+            show_counters();
+        }
+        HAL_Delay(10);
+    }
+#else
+    /* ----- Fonctionnement normal ----- */
+    {
+        char l0[17], l1[17];
+
+        if (valid)
+        {
+            snprintf(l0, sizeof(l0), "Lum:%-12u", (unsigned)lux);
+            if (dist_valid)
+                snprintf(l1, sizeof(l1), "Dist:%3ucm S:%03u", (unsigned)dist_cm, (unsigned)thr_cm);
+            else
+                snprintf(l1, sizeof(l1), "Dist:---  S:%03u ", (unsigned)thr_cm);
+        }
+        else
+        {
+            snprintf(l0, sizeof(l0), "Trame invalide  ");
+            snprintf(l1, sizeof(l1), "bad:%-11lu", (unsigned long)frames_bad);
+        }
+        lcd_print(0, 0, l0);
+        lcd_print(1, 0, l1);
+        HAL_Delay(100);
+    }
+#endif
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -388,7 +549,7 @@ static void MX_SPI4_Init(void)
   hspi4.Init.CLKPolarity = SPI_POLARITY_LOW;
   hspi4.Init.CLKPhase = SPI_PHASE_1EDGE;
   hspi4.Init.NSS = SPI_NSS_SOFT;
-  hspi4.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_64;
+  hspi4.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_16;
   hspi4.Init.FirstBit = SPI_FIRSTBIT_MSB;
   hspi4.Init.TIMode = SPI_TIMODE_DISABLE;
   hspi4.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
