@@ -205,6 +205,13 @@ static uint8_t gyro_read_reg(uint8_t reg)
 
     return grx[1];   /* grx[0] est recu pendant l'envoi de l'adresse : sans interet */
 }
+static void gyro_write_reg(uint8_t reg, uint8_t val)
+{
+    uint8_t gtx[2] = { reg & 0x7F, val }; /* bit 7 = 0 : écriture */
+    GYRO_CS_LOW();
+    HAL_SPI_Transmit(&hspi5, gtx, 2, 100);
+    GYRO_CS_HIGH();
+}
 
 #if EXPERIMENT
 /* ---------- Reconfiguration de SPI4 pour les experiences ---------- */
@@ -299,6 +306,7 @@ int main(void)
   MX_SPI4_Init();
   /* USER CODE BEGIN 2 */
 
+  gyro_write_reg(0x20, 0x0F); /* CTRL_REG1 : mode normal + axes X, Y, Z actifs */
   /* Les deux chip select au repos (niveau haut) avant toute communication */
   ESP_CS_HIGH();
   GYRO_CS_HIGH();
@@ -340,6 +348,7 @@ int main(void)
     /* ----- Bouton utilisateur (PA0) : change le seuil avec la commande 0x03 ----- */
     uint8_t btn = (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_0) == GPIO_PIN_SET);
 
+   
     memset(tx, 0, 8);
     if (btn && !btn_prev)                 /* front montant : nouvel appui */
     {
@@ -408,23 +417,71 @@ int main(void)
         HAL_Delay(10);
     }
 #else
-    /* ----- Fonctionnement normal ----- */
+    /* ----- Fonctionnement normal : affichage LCD ----- */
     {
+        /* Lecture des 3 axes du gyroscope sur SPI5 */
+        int16_t gx = (int16_t)((gyro_read_reg(0x29) << 8) | gyro_read_reg(0x28));
+        int16_t gy = (int16_t)((gyro_read_reg(0x2B) << 8) | gyro_read_reg(0x2A));
+        int16_t gz = (int16_t)((gyro_read_reg(0x2D) << 8) | gyro_read_reg(0x2C));
+
+        /* Alterne l'axe affiche (GX, GY, GZ) toutes les 1,5 s */
+        static uint8_t compteur_lcd = 0;
+        uint8_t axe = compteur_lcd / 15;
+        compteur_lcd++;
+        if (compteur_lcd >= 45)
+        {
+            compteur_lcd = 0;
+        }
+
+        const char *nom_axe;
+        int16_t val_brute;
+        if (axe == 0)
+        {
+            nom_axe = "GX";
+            val_brute = gx;
+        }
+        else if (axe == 1)
+        {
+            nom_axe = "GY";
+            val_brute = gy;
+        }
+        else
+        {
+            nom_axe = "GZ";
+            val_brute = gz;
+        }
+
+        /* Conversion en degres par seconde (8.75 mdps/LSB) */
+        int16_t gyro_dps = (int16_t)(((int32_t)val_brute * 875) / 100000);
+
         char l0[17], l1[17];
 
         if (valid)
         {
-            snprintf(l0, sizeof(l0), "Lum:%-12u", (unsigned)lux);
+            /* Conversion de la luminosite (0..4095) en pourcentage (0..100%) */
+            uint8_t lum_pct = (uint8_t)(((uint32_t)lux * 100U) / 4095U);
+            if (lum_pct > 100)
+            {
+                lum_pct = 100;
+            }
+
+            snprintf(l0, sizeof(l0), "L:%3u%% %s:%-5d ", (unsigned)lum_pct, nom_axe, (int)gyro_dps);
+
             if (dist_valid)
+            {
                 snprintf(l1, sizeof(l1), "Dist:%3ucm S:%03u", (unsigned)dist_cm, (unsigned)thr_cm);
+            }
             else
+            {
                 snprintf(l1, sizeof(l1), "Dist:---  S:%03u ", (unsigned)thr_cm);
+            }
         }
         else
         {
             snprintf(l0, sizeof(l0), "Trame invalide  ");
             snprintf(l1, sizeof(l1), "bad:%-11lu", (unsigned long)frames_bad);
         }
+
         lcd_print(0, 0, l0);
         lcd_print(1, 0, l1);
         HAL_Delay(100);
